@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -11,8 +12,17 @@ import (
 	"time"
 )
 
-func collect(dir string, since, until time.Time) (report, error) {
+type commit struct {
+	at                          time.Time
+	name, email, subject, paths string
+}
+
+func collect(dir string, since, until time.Time, input io.Reader) (report, error) {
 	r := report{Since: since, Until: until, Projects: []*project{}}
+	path, authors, err := readAuthors()
+	if err != nil {
+		return r, err
+	}
 	root, err := filepath.Abs(dir)
 	if err != nil {
 		return r, err
@@ -28,7 +38,7 @@ func collect(dir string, since, until time.Time) (report, error) {
 		}
 		if !d.IsDir() {
 			if path == root {
-				return fmt.Errorf("%s no es un directorio", root)
+				return fmt.Errorf("%s is not a directory", root)
 			}
 			return nil
 		}
@@ -68,7 +78,27 @@ func collect(dir string, since, until time.Time) (report, error) {
 		}()
 	}
 	wg.Wait()
+	if input != nil {
+		authors, err = discoverAuthors(projects, path, authors, input, os.Stderr)
+		if err != nil {
+			return r, err
+		}
+	}
 	for _, p := range projects {
+		if len(p.commits) > 0 && p.gitEmail == "" && len(authors) == 0 {
+			fmt.Fprintln(os.Stderr, p.Path, "no Git author email configured")
+		}
+		for _, c := range p.commits {
+			if !strings.EqualFold(c.email, p.gitEmail) && !hasAuthor(authors, c.email) {
+				continue
+			}
+			for _, file := range strings.Split(c.paths, "\x00") {
+				if info, err := os.Lstat(filepath.Join(p.Path, file)); err == nil && !info.IsDir() {
+					r.add(p, event{c.at, "commit", file, c.subject})
+				}
+			}
+		}
+		p.commits = nil
 		if len(p.Events) > 0 {
 			r.Projects = append(r.Projects, p)
 		}
@@ -93,7 +123,7 @@ func (r *report) git(p *project, projects map[string]*project) error {
 	if info, err := os.Stat(filepath.Join(p.Path, ".git")); err == nil && !info.IsDir() {
 		common, err := git(p.Path, "rev-parse", "--path-format=absolute", "--git-common-dir")
 		if err != nil {
-			return fmt.Errorf("no se pudo resolver el worktree. Revisa la ruta en .git")
+			return fmt.Errorf("could not resolve the worktree. Check the path in .git")
 		}
 		if projects[filepath.Dir(strings.TrimSpace(common))] != nil {
 			refs = nil
@@ -101,7 +131,7 @@ func (r *report) git(p *project, projects map[string]*project) error {
 			refs = []string{"HEAD"}
 		}
 	}
-	status, err := git(p.Path, "status", "--porcelain=v1", "--branch", "--no-renames", "-z")
+	status, err := git(p.Path, "status", "--porcelain=v1", "--branch", "--no-renames", "--untracked-files=all", "-z")
 	if err != nil {
 		return err
 	}
@@ -116,31 +146,42 @@ func (r *report) git(p *project, projects map[string]*project) error {
 		if path == "jots" || strings.HasPrefix(path, "jots/") {
 			continue
 		}
-		if info, err := os.Lstat(filepath.Join(p.Path, path)); err == nil {
+		if info, err := os.Lstat(filepath.Join(p.Path, path)); err == nil && !info.IsDir() {
 			r.add(p, event{info.ModTime(), "local", path, strings.TrimSpace(line[:2])})
+		}
+	}
+	config, _ := git(p.Path, "config", "-z", "--get-regexp", "^user[.](name|email)$")
+	for _, entry := range strings.Split(config, "\x00") {
+		key, value, _ := strings.Cut(entry, "\n")
+		switch key {
+		case "user.name":
+			p.gitName = strings.TrimSpace(value)
+		case "user.email":
+			p.gitEmail = strings.TrimSpace(value)
 		}
 	}
 	if len(refs) == 0 || strings.HasPrefix(branch, "No commits yet on ") {
 		return nil
 	}
-	email, err := git(p.Path, "config", "user.email")
-	if err != nil {
-		return fmt.Errorf("sin correo de autor en Git")
-	}
-	log, err := git(p.Path, append([]string{"log", "--since=" + r.Since.Format(time.RFC3339), "--format=%cI%x00%ae%x00%h%x00%s"}, refs...)...)
+	args := []string{"log", "--since=" + r.Since.Format(time.RFC3339),
+		"--name-only", "--diff-filter=ACMRT", "-z", "--format=%x00%cI%x09%ae%x09%an%x09%s"}
+	log, err := git(p.Path, append(args, refs...)...)
 	if err != nil {
 		return err
 	}
-	for _, line := range strings.Split(log, "\n") {
-		parts := strings.SplitN(line, "\x00", 4)
-		if len(parts) != 4 || !strings.EqualFold(parts[1], strings.TrimSpace(email)) {
+	for _, record := range strings.Split(strings.Trim(log, "\x00"), "\x00\x00") {
+		header, paths, ok := strings.Cut(record, "\x00\n")
+		parts := strings.SplitN(header, "\t", 4)
+		if !ok || len(parts) != 4 || parts[1] == "" {
 			continue
 		}
 		at, err := time.Parse(time.RFC3339, parts[0])
 		if err != nil {
 			return err
 		}
-		r.add(p, event{at, "commit", parts[2], parts[3]})
+		if !at.Before(r.Since) && !at.After(r.Until) {
+			p.commits = append(p.commits, commit{at, parts[2], parts[1], parts[3], paths})
+		}
 	}
 	return nil
 }

@@ -16,11 +16,11 @@ Probamos una vista consolidada de pendientes en una nota. Quedó una pregunta
 más útil para explorar. ¿Cuánto contexto se puede reconstruir bajo demanda a
 partir de las huellas que ya deja el trabajo?
 
-La [prueba de concepto](../README.md) separa la recolección repetible de
-evidencia de la síntesis con un modelo. El comando reúne actividad de Git
-y Jots en el directorio indicado y sus subdirectorios.
+La [prueba de concepto](../README.md) reúne actividad de Git y Jots en el
+directorio indicado y sus subdirectorios. El comando muestra una tabla por
+proyecto o entrega todos los registros en JSON.
 
-En la prueba inicial, que incluía conversaciones de Codex, `recap -json` mostró
+En la prueba inicial, que incluía conversaciones de Codex, `recap --json` mostró
 14 registros de dos proyectos en siete días en el espacio de seguridad.
 Para reconstruir el próximo paso y recuperar los plazos hubo que abrir las
 notas referenciadas. El caso sirve para evaluar cuánto trabajo de interpretación
